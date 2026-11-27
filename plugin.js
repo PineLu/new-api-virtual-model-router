@@ -6,8 +6,8 @@ export const meta = {
   apiVersion: 1,
   key: "virtual-model-router",
   name: { en: "Virtual Model Router", zh: "虚拟模型路由" },
-  version: "0.3.6",
-  author: { name: "PineLu" },
+  version: "0.4.1",
+  author: { name: "PineLu", url: "https://github.com/PineLu/new-api-virtual-model-router" },
   description: {
     en: "Route virtual model groups and pass through real models across Chat, Responses and Anthropic Messages using New API protocol converters.",
     zh: "通过 New API 协议转换器，为 Chat、Responses 和 Anthropic Messages 提供统一的虚拟模型路由及真实模型直通。"
@@ -86,6 +86,15 @@ export const meta = {
               default: 1,
               minimum: 0,
               maximum: 100000
+            },
+            vision: {
+              type: "boolean",
+              title: { en: "Supports images", zh: "支持图片" },
+              description: {
+                en: "Mark a target that accepts image input. Requests containing images are routed only to these targets.",
+                zh: "标记该上游模型可接收图片。含图片的请求只会路由到这些目标。"
+              },
+              default: false
             }
           },
           required: ["alias", "name"]
@@ -100,6 +109,34 @@ export const meta = {
           zh: "以对外模型别名为键，每个模型组包含 models 数组；为空时自动读取表格配置。"
         },
         visibleWhen: { editorMode: ["json"] }
+      },
+      imageDetection: {
+        type: "string",
+        title: { en: "Image detection scope", zh: "图片检测范围" },
+        description: {
+          en: "all (default) scans every message, so a conversation that once carried an image keeps using vision targets. latest only counts images in the last user message and strips images from earlier turns, so a text-only follow-up returns to text targets at the cost of the model no longer seeing the image.",
+          zh: "all（默认）扫描全部消息，贴过图的会话会持续使用视觉模型；latest 只统计最后一条 user 消息的图片，并剥离历史轮次里的图片，纯文本追问会回到文本模型，代价是模型看不到那张图。"
+        },
+        enum: ["all", "latest"],
+        enumTitles: [
+          { en: "All messages (all)", zh: "全部消息（all）" },
+          { en: "Last user message only (latest)", zh: "仅最后一条用户消息（latest）" }
+        ],
+        default: "all"
+      },
+      imagePolicy: {
+        type: "string",
+        title: { en: "Image policy without a vision target", zh: "无视觉模型时的图片策略" },
+        description: {
+          en: "When a request contains images and no candidate is marked vision: true: strip removes the images and adds a text placeholder; error fails the request. A group-level imagePolicy overrides this value. Defaults to error.",
+          zh: "当请求含图片且没有 vision: true 的候选时：strip 剥离图片并插入文本占位；error 直接失败。模型组内的 imagePolicy 会覆盖该值。默认 error。"
+        },
+        enum: ["error", "strip"],
+        enumTitles: [
+          { en: "Fail the request (error)", zh: "直接失败（error）" },
+          { en: "Strip images and continue (strip)", zh: "剥离图片继续（strip）" }
+        ],
+        default: "error"
       },
       maxRetries: {
         type: "integer",
@@ -167,6 +204,118 @@ const isRecord = (v) => v !== null && typeof v === "object" && !Array.isArray(v)
 const hasOwn = (v, key) => Object.prototype.hasOwnProperty.call(v, key);
 const integerInRange = (v, min, max, fallback) =>
   Number.isInteger(v) && v >= min && v <= max ? v : fallback;
+
+const IMAGE_PART_TYPES = new Set(["image_url", "input_image", "image"]);
+const IMAGE_PLACEHOLDER = "[image omitted: the routed model does not support image input]";
+const IMAGE_ERROR_SIGNAL = /image|vision|multimodal|图片|图像|视觉|多模态/i;
+const IMAGE_ERROR_PHRASE = /not\s+support|unsupported|not\s+allowed|only\s+support|invalid|不支持/i;
+
+function isImagePart(part) {
+  return isRecord(part) && typeof part.type === "string" && IMAGE_PART_TYPES.has(part.type);
+}
+
+function countImagePartsInMessage(message) {
+  if (!isRecord(message) || !Array.isArray(message.content)) return 0;
+  let count = 0;
+  for (const part of message.content) if (isImagePart(part)) count++;
+  return count;
+}
+
+/** Count image parts across all chat messages. RelayKit normalises Anthropic
+ * and Responses payloads to Chat before this hook runs, so Chat shapes are the
+ * only ones that need handling; the extra types are cheap defensive coverage. */
+export function countImageParts(body) {
+  if (!isRecord(body) || !Array.isArray(body.messages)) return 0;
+  let count = 0;
+  for (const message of body.messages) count += countImagePartsInMessage(message);
+  return count;
+}
+
+function stripMessageImages(message) {
+  if (!isRecord(message) || !Array.isArray(message.content))
+    return { message, removed: 0 };
+  const kept = [];
+  let removed = 0;
+  for (const part of message.content) {
+    if (isImagePart(part)) { removed++; continue; }
+    kept.push(part);
+  }
+  if (!removed) return { message, removed: 0 };
+  kept.push({ type: "text", text: IMAGE_PLACEHOLDER });
+  return { message: { ...message, content: kept }, removed };
+}
+
+/** Replace every image part with one text placeholder per message. */
+export function stripImageParts(body) {
+  if (!isRecord(body) || !Array.isArray(body.messages)) return body;
+  let removed = 0;
+  const messages = body.messages.map((message) => {
+    const result = stripMessageImages(message);
+    removed += result.removed;
+    return result.message;
+  });
+  return removed ? { ...body, messages } : body;
+}
+
+/** "latest" mode: only the last user message keeps its images. Images in
+ * earlier turns are replaced with the placeholder so a text-only target never
+ * receives an image part, and the routed decision is based on the latest turn
+ * alone. */
+export function scopeImagesToLatestUser(body) {
+  if (!isRecord(body) || !Array.isArray(body.messages))
+    return { body, count: 0, strippedHistory: 0 };
+  let lastUser = -1;
+  for (let i = body.messages.length - 1; i >= 0; i--) {
+    const message = body.messages[i];
+    if (isRecord(message) && message.role === "user") { lastUser = i; break; }
+  }
+  if (lastUser < 0) return { body, count: 0, strippedHistory: 0 };
+  const count = countImagePartsInMessage(body.messages[lastUser]);
+  let strippedHistory = 0;
+  const messages = body.messages.map((message, index) => {
+    if (index === lastUser) return message;
+    const result = stripMessageImages(message);
+    strippedHistory += result.removed;
+    return result.message;
+  });
+  return {
+    body: strippedHistory ? { ...body, messages } : body,
+    count,
+    strippedHistory
+  };
+}
+
+/** Only a 400/422 that explicitly mentions image/vision capability counts as a
+ * capability error. A generic 400 (bad parameters, context too long) must never
+ * be retried, or real client errors would be masked by another target. */
+export function isImageUnsupportedError(status, body) {
+  if (status !== 400 && status !== 422) return false;
+  if (typeof body !== "string" || !body) return false;
+  const text = body.slice(0, 4000);
+  return IMAGE_ERROR_SIGNAL.test(text) && IMAGE_ERROR_PHRASE.test(text);
+}
+
+export function normalizeImagePolicy(value) {
+  return value === "strip" ? "strip" : "error";
+}
+
+/** Group-level policy wins; otherwise the channel-level default applies. */
+export function resolveImagePolicy(group, config) {
+  if (isRecord(group) && typeof group.imagePolicy === "string")
+    return normalizeImagePolicy(group.imagePolicy);
+  return normalizeImagePolicy(isRecord(config) ? config.imagePolicy : undefined);
+}
+
+export function normalizeImageDetection(value) {
+  return value === "latest" ? "latest" : "all";
+}
+
+/** Group-level setting wins; otherwise the channel-level default applies. */
+export function resolveImageDetection(group, config) {
+  if (isRecord(group) && typeof group.imageDetection === "string")
+    return normalizeImageDetection(group.imageDetection);
+  return normalizeImageDetection(isRecord(config) ? config.imageDetection : undefined);
+}
 
 /** Best-effort in-process cooldown marks. Keys are plain strings, values are
  * plain numbers only: never retain request bodies, ctx or other host objects,
@@ -313,7 +462,7 @@ export function normalizeGroup(groups, alias) {
       throw new Error("virtual model " + alias + ": invalid priority for " + name);
     if (!Number.isInteger(weight) || weight < 0 || weight > 100000)
       throw new Error("virtual model " + alias + ": invalid weight for " + name);
-    return { name, enabled: raw.enabled !== false, priority, weight };
+    return { name, enabled: raw.enabled !== false, priority, weight, vision: raw.vision === true };
   });
   if (!models.some(m => m.enabled && m.weight > 0))
     throw new Error("virtual model " + alias + ": at least one enabled candidate with positive weight required");
@@ -379,7 +528,8 @@ function groupsFromRoutes(routes) {
     groups[alias].models.push({
       name: route.name,
       priority: route.priority,
-      weight: route.weight
+      weight: route.weight,
+      vision: route.vision === true
     });
   });
   return groups;
@@ -426,12 +576,41 @@ export function convertRequest(ctx, request) {
   }
   const models = normalizeGroup(groups, alias);
   const config = isRecord(ctx.config) ? ctx.config : {};
+  const imagePolicy = resolveImagePolicy(groups[alias], config);
+  const imageDetection = resolveImageDetection(groups[alias], config);
+  let routedBody = request.body;
+  let imageCount = 0;
+  let strippedHistory = 0;
+  if (imageDetection === "latest") {
+    const scoped = scopeImagesToLatestUser(request.body);
+    routedBody = scoped.body;
+    imageCount = scoped.count;
+    strippedHistory = scoped.strippedHistory;
+  } else {
+    imageCount = countImageParts(request.body);
+  }
+  const hasImage = imageCount > 0;
+  let candidatePool = models;
+  let imageStripped = false;
+  if (hasImage) {
+    const visionModels = models.filter(m => m.vision);
+    if (visionModels.length) {
+      candidatePool = visionModels;
+    } else if (imagePolicy === "strip") {
+      routedBody = stripImageParts(routedBody);
+      imageStripped = true;
+    } else {
+      throw new Error("virtual model " + alias + ": request contains " + imageCount
+        + " image part(s) but no candidate is marked vision: true"
+        + " (mark a candidate with vision: true, or set imagePolicy to \"strip\")");
+    }
+  }
   const fallbackStatuses = normalizeFallbackStatuses(config.fallbackStatuses);
   const cooldownSeconds = integerInRange(config.cooldownSeconds, 0, 600, 0);
   const now = cooldownSeconds > 0 ? nowSeconds() : 0;
-  const chosen = chooseWithCooldown(models, alias, [], now, cooldownSeconds);
+  const chosen = chooseWithCooldown(candidatePool, alias, [], now, cooldownSeconds);
   if (chosen === null) throw new Error("virtual model " + alias + ": no eligible candidates");
-  const body = { ...request.body, model: chosen.name };
+  const body = { ...routedBody, model: chosen.name };
   const maxRetries = integerInRange(config.maxRetries, 0, 2, 1);
   const maxReplayBytes = integerInRange(config.maxReplayBytes, 0, 65536, 32768);
   const replayBody = maxRetries > 0 && utf8Length(JSON.stringify(body), maxReplayBytes) <= maxReplayBytes
@@ -441,6 +620,7 @@ export function convertRequest(ctx, request) {
     state: {
       alias, models, attempted: [chosen.name], maxRetries,
       stream: request.stream === true, replayBody,
+      hasImage, imageStripped, imagePolicy, imageDetection, strippedHistory,
       fallbackStatuses, cooldownSeconds,
       fallbackTraceEnabled: config.fallbackTraceEnabled === true,
       fallbackWebhookUrl: typeof config.fallbackWebhookUrl === "string" ? config.fallbackWebhookUrl : "",
@@ -453,18 +633,26 @@ export function convertRequest(ctx, request) {
 export function convertResponse(ctx, response) {
   const state = ctx.state;
   const statuses = normalizeFallbackStatuses(state?.fallbackStatuses);
-  if (statuses.includes(response.status)
-      && isRecord(state) && isRecord(state.replayBody)
-      && Array.isArray(state.models) && Array.isArray(state.attempted)
-      && state.attempted.length <= state.maxRetries) {
+  const retryable = isRecord(state) && isRecord(state.replayBody)
+    && Array.isArray(state.models) && Array.isArray(state.attempted)
+    && state.attempted.length <= state.maxRetries;
+  // A vision-capable target was selected but the upstream still rejected the
+  // images: retry inside the vision pool only. Generic 400/422 stay terminal.
+  const imageUnsupported = isImageUnsupportedError(response.status, response.body)
+    && state?.hasImage === true && state?.imageStripped !== true;
+  if (retryable && (statuses.includes(response.status) || imageUnsupported)) {
     const seconds = integerInRange(state.cooldownSeconds, 0, 600, 0);
     const now = seconds > 0 ? nowSeconds() : 0;
     const failed = state.attempted[state.attempted.length - 1];
     markCooling(state.alias, failed, now, seconds);
-    const chosen = chooseWithCooldown(state.models, state.alias, state.attempted, now, seconds);
+    const pool = state.hasImage && !state.imageStripped
+      ? state.models.filter(m => m.vision)
+      : state.models;
+    const chosen = chooseWithCooldown(pool, state.alias, state.attempted, now, seconds);
     if (chosen !== null) {
       const trace = Array.isArray(state.fallbackTrace) ? state.fallbackTrace : [];
       const event = { alias: state.alias, from: failed, status: response.status, to: chosen.name };
+      if (imageUnsupported) event.reason = "image_unsupported";
       if (now) event.at = now;
       const hook = emitFallbackEvent(state, event);
       if (hook) event.webhook = hook;

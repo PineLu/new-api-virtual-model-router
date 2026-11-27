@@ -4,13 +4,14 @@
 
 A lightweight **Provider Plugin API v1** for [New API](https://github.com/QuantumNous/new-api). Routes one virtual alias (for example `auto-code`) to multiple real models served by **the same provider, Base URL and API key**.
 
-> **Status: v0.3.1 adds configurable retryable statuses, an optional best-effort cooldown and fallback tracing, and passes 36 unit tests.** The Anthropic/Responses routes and the new options still require live rc.51 integration tests; real-provider reliability and accurate per-target billing are not verified.
+> **Status: v0.4.1 adds vision-aware routing (`vision` flag, `imagePolicy` strip/error, `imageDetection` all/latest) on top of the v0.3.x fallback controls, and passes 57 unit tests.** Vision routing, the Anthropic/Responses routes and the fallback options still require live rc.51 integration tests; real-provider reliability and accurate per-target billing are not verified.
 
 ## Current scope
 
 - Virtual model aliases with multiple real upstream targets, plus transparent passthrough of directly requested models already selected by the New API gateway.
 - Highest priority first; weighted random selection within equal priority.
 - Disable a target via `enabled: false` or `weight: 0`.
+- Vision-aware routing: image requests go only to candidates marked `vision: true`; without one, `imagePolicy` either fails the request or strips the images before routing.
 - Optional bounded fallback before a successful response starts; the retryable status list is configurable (`fallbackStatuses`, default `429, 502, 503, 504`).
 - OpenAI Chat Completions, Anthropic Messages and OpenAI Responses client routes, all converging on one OpenAI Chat routing core through New API RelayKit.
 - OpenAI Chat JSON/SSE passthrough, including tool calls; protocol conversion is owned by New API, not reimplemented in this plugin.
@@ -63,6 +64,48 @@ Four optional channel settings, all opt-in with backward-compatible defaults:
 | `fallbackWebhookUrl` | `""` (off) | Best-effort GET notification via host `utils.fetch`; **not available on rc.51** ("utils.fetch is not available in convertResponse"). |
 
 Successful fallbacks stay native and are never modified. The cooldown table is in-process only (not shared across instances or restarts), The webhook is GET-only (provider hooks cannot POST) and, on rc.51, provider hooks have no `utils.fetch` at all, so it is a no-op there. Neither option is a correctness guarantee. Full boundaries, rationale and verification notes: [fallback observability](docs/fallback-observability.md).
+
+## Vision-aware routing (v0.4.0–v0.4.1)
+
+Mark the candidates that accept images:
+
+```json
+{
+  "groups": {
+    "auto-code": {
+      "models": [
+        { "name": "gpt-4o",      "priority": 10, "weight": 30, "vision": true },
+        { "name": "deepseek-v3", "priority": 10, "weight": 70 }
+      ],
+      "imagePolicy": "strip"
+    }
+  }
+}
+```
+
+Behaviour when a Chat request contains `image_url` / `input_image` parts:
+
+1. If any candidate has `vision: true`, the request is routed **only** inside that pool. Weighted sampling can no longer send an image to a text-only model.
+2. If no candidate has `vision: true`, `imagePolicy` decides:
+   - `error` (default): the request fails with an explicit message. Nothing is silently dropped.
+   - `strip`: every image part is replaced by one text placeholder per message (`[image omitted: ...]`) and the text-only request proceeds normally.
+3. A `400`/`422` whose body explicitly mentions image/vision capability still triggers one fallback, but only to another vision candidate. Generic `400`/`422` replies stay terminal, so real client errors are not masked or double-billed.
+
+`imagePolicy` can be set per group, which then overrides the channel-level value. The table editor exposes the same flag as a `vision` column.
+
+`imageDetection` decides which messages count as image-bearing:
+
+| Value | Behaviour |
+| --- | --- |
+| `all` (default) | Scans every message. A conversation that once carried an image keeps using vision targets for its whole lifetime, so follow-up questions still see the picture. |
+| `latest` | Only the last user message counts; images in earlier turns are replaced by the same placeholder. A text-only follow-up returns to the cheaper text targets, at the cost of the model no longer seeing the image. |
+
+Two constraints worth knowing:
+
+- Vision-to-vision fallback replays the original body, so a base64 image larger than `maxReplayBytes` (32KB default) cannot be retried. `strip` is immune because the stripped body is small.
+- `strip` is a lossy downgrade: the model never sees the image. Use `error` when silently ignoring an attachment is worse than failing.
+
+Full behaviour matrix, limits and trace diagnosis: [vision routing](docs/vision-routing.md).
 
 ## Direct model passthrough
 

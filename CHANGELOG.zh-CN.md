@@ -1,10 +1,38 @@
 ---
 changelogVersion: 1
 plugin: virtual-model-router
-version: 0.3.6
+version: 0.4.1
 locale: zh-CN
 ---
 # Changelog
+
+## [0.4.1]
+
+### Added
+
+- `imageDetection`（默认 `all`，可选 `latest`）：`all` 扫描全部消息，贴过图的会话会持续走视觉模型；`latest` 只统计最后一条 user 消息，并把历史轮次的图片替换为占位文本，纯文本追问会回到更便宜的文本模型。
+- 模型组级 `imageDetection` 可覆盖渠道级配置，规则与 `imagePolicy` 一致。
+- 新增 7 项单元测试：两种范围、当前轮带图路由、`error` 策略下的纯文本追问、组级覆盖。
+
+### Compatibility
+
+- 默认 `all`，与 0.4.0 行为完全一致，现有渠道无需改动。
+- `latest` 对追问是有损的：历史图片被剥离后，模型无法再回答关于那张图的问题。
+
+## [0.4.0]
+
+### Added
+
+- 视觉能力感知路由：候选可声明 `vision: true`。Chat 消息中含图片时，**只从支持视觉的候选中**选择，不会再因加权随机落到纯文本模型。
+- `imagePolicy`（渠道级，模型组可覆盖）：`error`（默认）在有图但无视觉候选时直接失败；`strip` 剥离所有图片、每条消息插入一条文本占位，然后按纯文本正常路由。
+- 上游返回“图片不支持”类错误（400/422 且响应体明确提到 image/vision 能力）时，**只在视觉候选池内**回退一次，轨迹记录 `reason: "image_unsupported"`。普通 400/422（参数错误、上下文超长、内容审核）仍然直接失败。
+- 表格编辑器新增 `vision` 列。
+- 新增 10 项单元测试：能力过滤、两种策略、组级覆盖、定向图片回退、剥离后大请求可重放、表格标记。
+
+### Compatibility
+
+- 现有配置行为不变：`vision` 默认 `false`、`imagePolicy` 默认 `error`，纯文本请求完全走原路径。
+- 已知限制：视觉候选之间的回退会重放原请求，仍受 `maxReplayBytes`（默认 32KB）限制。base64 图片超过该体积时无法重放；`strip` 因剥离后 body 很小，不受此限制。
 
 ## [0.3.6]
 

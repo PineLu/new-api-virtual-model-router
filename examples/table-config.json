@@ -5,7 +5,8 @@
       "alias": "auto-code",
       "name": "model-a",
       "priority": 10,
-      "weight": 70
+      "weight": 70,
+      "vision": true
     },
     {
       "alias": "auto-code",
@@ -20,6 +21,8 @@
       "weight": 100
     }
   ],
+  "imagePolicy": "error",
+  "imageDetection": "all",
   "maxRetries": 1,
   "maxReplayBytes": 32768,
   "fallbackStatuses": [429, 502, 503, 504],

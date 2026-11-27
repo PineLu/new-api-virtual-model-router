@@ -1,12 +1,40 @@
 ---
 changelogVersion: 1
 plugin: virtual-model-router
-version: 0.3.6
+version: 0.4.1
 locale: en
 translations:
   zh-CN: CHANGELOG.zh-CN.md
 ---
 # Changelog
+
+## [0.4.1]
+
+### Added
+
+- `imageDetection` (`all` default, `latest`): `all` scans every message, so a conversation that once carried an image keeps routing to vision targets; `latest` counts only the last user message and replaces images from earlier turns with the placeholder, so a text-only follow-up returns to the cheaper text targets.
+- Group-level `imageDetection` overrides the channel-level value, matching how `imagePolicy` works.
+- 7 new unit tests covering both scopes, current-image routing, text-only follow-ups under `error`, and the group override.
+
+### Compatibility
+
+- Defaults to `all`, which is exactly the v0.4.0 behaviour; existing channels need no change.
+- `latest` is intentionally lossy for follow-ups: once an earlier turn's image is stripped, the model can no longer answer questions about it.
+
+## [0.4.0]
+
+### Added
+
+- Vision-aware routing: a candidate may declare `vision: true`. A request whose Chat messages contain image parts is selected **only** from vision-capable candidates, so it can no longer land on a text-only model by weighted sampling.
+- `imagePolicy` (channel level, overridable per group): `error` (default) fails the request when images are present and no vision candidate exists; `strip` removes every image part, inserts one text placeholder per message, and routes the text-only body normally.
+- Image-unsupported upstream replies (400/422 whose body explicitly mentions image/vision capability) trigger one fallback **inside the vision pool**, recorded as `reason: "image_unsupported"`. Generic 400/422 (bad parameters, context length, moderation) stay terminal.
+- Table editor gained a `vision` column next to priority and weight.
+- 10 new unit tests covering capability filtering, both policies, group-level override, targeted image fallback, oversized-body replay after strip, and the table flag.
+
+### Compatibility
+
+- Existing configurations keep their behaviour: `vision` defaults to `false` and `imagePolicy` to `error`, and text-only requests take exactly the old path.
+- Known limit: a vision-to-vision fallback replays the original request, so it is still bounded by `maxReplayBytes` (32KB default). A base64 image above that size is not replayable; `strip` avoids the problem because the stripped body is small.
 
 ## [0.3.6]
 

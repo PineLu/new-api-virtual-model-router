@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { meta, normalizeGroup, chooseModel, convertRequest, convertResponse, resolveModelGroups, normalizeFallbackStatuses } from "../plugin.js";
+import { meta, normalizeGroup, chooseModel, convertRequest, convertResponse, resolveModelGroups, normalizeFallbackStatuses, normalizeImagePolicy, normalizeImageDetection, isImageUnsupportedError } from "../plugin.js";
 
 const groups = {
   "auto-code": {
@@ -29,7 +29,7 @@ const req = (stream = false) => ({
 
 test("manifest exposes Chat, Anthropic Messages and Responses routes through Chat", () => {
   assert.equal(meta.apiVersion, 1);
-  assert.equal(meta.version, "0.3.6");
+  assert.equal(meta.version, "0.4.1");
   assert.deepEqual(meta.models, ["auto-code"]); // rc.51 channel picker expects a non-empty models array
   assert.deepEqual(meta.relay, [
     {
@@ -51,7 +51,12 @@ test("manifest exposes Chat, Anthropic Messages and Responses routes through Cha
   assert.equal(meta.channelConfig.properties.editorMode.default, "json");
   const rows = meta.channelConfig.properties.routes;
   assert.equal(rows.type, "array");
-  assert.deepEqual(Object.keys(rows.items.properties), ["alias", "name", "priority", "weight"]);
+  assert.deepEqual(Object.keys(rows.items.properties), ["alias", "name", "priority", "weight", "vision"]);
+  assert.equal(rows.items.properties.vision.default, false);
+  assert.deepEqual(meta.channelConfig.properties.imagePolicy.enum, ["error", "strip"]);
+  assert.equal(meta.channelConfig.properties.imagePolicy.default, "error");
+  assert.deepEqual(meta.channelConfig.properties.imageDetection.enum, ["all", "latest"]);
+  assert.equal(meta.channelConfig.properties.imageDetection.default, "all");
   assert.deepEqual(rows.visibleWhen.editorMode, ["table"]);
   assert.deepEqual(meta.channelConfig.properties.groups.visibleWhen.editorMode, ["json"]);
   const cfg = meta.channelConfig.properties;
@@ -542,4 +547,239 @@ test("the active mode's own field wins when both are populated", () => {
 
 test("a non-array routes value still fails loudly in table mode", () => {
   assert.throws(() => resolveModelGroups({ editorMode: "table", routes: "nope" }), /must be an array/);
+});
+
+// ---- 0.4.0: vision capability routing and image policy ----
+
+const imageReq = (alias) => ({
+  model: alias, stream: false,
+  body: {
+    model: alias, stream: false,
+    messages: [{
+      role: "user",
+      content: [
+        { type: "text", text: "what is in this picture?" },
+        { type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } }
+      ]
+    }]
+  }
+});
+
+const onlyText = (alias) => ({ [alias]: { models: [{ name: "text-model", priority: 10, weight: 1 }] } });
+const textAndVision = (alias) => ({ [alias]: { models: [
+  { name: "text-model", priority: 10, weight: 100 },
+  { name: "vision-model", priority: 1, weight: 1, vision: true }
+] } });
+
+test("image requests are routed only to vision-capable candidates", () => {
+  const a = "img-vision";
+  const out = convertRequest({ config: { groups: textAndVision(a) } }, imageReq(a));
+  assert.equal(out.body.model, "vision-model");
+  assert.deepEqual(out.state.attempted, ["vision-model"]);
+  assert.equal(out.state.hasImage, true);
+  assert.equal(out.state.imageStripped, false);
+  // The full model list is retained so later fallback can still reason about it.
+  assert.equal(out.state.models.length, 2);
+});
+
+test("image request fails by default when no candidate is vision-capable", () => {
+  const a = "img-no-vision";
+  assert.throws(
+    () => convertRequest({ config: { groups: onlyText(a) } }, imageReq(a)),
+    /no candidate is marked vision: true/
+  );
+});
+
+test("imagePolicy strip removes images, adds a placeholder and keeps routing", () => {
+  const a = "img-strip";
+  const request = imageReq(a);
+  const out = convertRequest({ config: { groups: onlyText(a), imagePolicy: "strip" } }, request);
+  assert.equal(out.body.model, "text-model");
+  const parts = out.body.messages[0].content;
+  assert.equal(parts.some(p => p.type === "image_url"), false);
+  assert.ok(parts.some(p => p.type === "text" && /image omitted/.test(p.text)));
+  assert.equal(out.state.hasImage, true);
+  assert.equal(out.state.imageStripped, true);
+  // The caller's original request is never mutated.
+  assert.equal(request.body.messages[0].content[1].type, "image_url");
+});
+
+test("group-level imagePolicy overrides the channel-level default", () => {
+  const a = "img-group-policy";
+  const groups = { [a]: { ...onlyText(a)[a], imagePolicy: "strip" } };
+  const out = convertRequest({ config: { groups, imagePolicy: "error" } }, imageReq(a));
+  assert.equal(out.state.imagePolicy, "strip");
+  assert.equal(out.state.imageStripped, true);
+});
+
+test("an image-unsupported 400 retries inside the vision pool only", () => {
+  const a = "img-retry";
+  const groups = { [a]: { models: [
+    { name: "vision-a", priority: 10, weight: 1, vision: true },
+    { name: "vision-b", priority: 5, weight: 1, vision: true }
+  ] } };
+  const first = convertRequest({ config: { groups } }, imageReq(a));
+  assert.equal(first.body.model, "vision-a");
+  const out = convertResponse({ state: first.state }, {
+    status: 400,
+    body: '{"error":{"message":"Invalid content type. image_url is only supported by certain models."}}'
+  });
+  assert.ok(out.next);
+  assert.equal(out.next.body.model, "vision-b");
+  assert.equal(out.state.fallbackTrace[0].reason, "image_unsupported");
+});
+
+test("a generic 400 stays terminal even for image requests", () => {
+  const a = "img-generic-400";
+  const first = convertRequest({ config: { groups: textAndVision(a) } }, imageReq(a));
+  const out = convertResponse({ state: first.state }, {
+    status: 400, body: '{"error":{"message":"context length exceeded"}}'
+  });
+  assert.equal(out.next, undefined);
+  assert.equal(out.body.error.message, "context length exceeded");
+});
+
+test("isImageUnsupportedError matches only capability-shaped 400/422 replies", () => {
+  assert.equal(isImageUnsupportedError(400, '{"error":{"message":"Invalid content type. image_url is only supported by certain models."}}'), true);
+  assert.equal(isImageUnsupportedError(422, '{"error":{"message":"model does not support vision input"}}'), true);
+  assert.equal(isImageUnsupportedError(400, '{"error":{"message":"不支持图片输入"}}'), true);
+  assert.equal(isImageUnsupportedError(400, '{"error":{"message":"context length exceeded"}}'), false);
+  assert.equal(isImageUnsupportedError(429, '{"error":{"message":"image not supported"}}'), false);
+  assert.equal(isImageUnsupportedError(400, "not json image"), false);
+});
+
+test("strip makes an oversized image request replayable", () => {
+  const a = "img-strip-replay";
+  const request = imageReq(a);
+  request.body.messages[0].content[1].image_url.url = "data:image/png;base64," + "A".repeat(60000);
+  const first = convertRequest({ config: {
+    groups: { [a]: { models: [
+      { name: "t1", priority: 10, weight: 1 },
+      { name: "t2", priority: 5, weight: 1 }
+    ] } },
+    imagePolicy: "strip"
+  } }, request);
+  assert.ok(first.state.replayBody, "the stripped body must fit maxReplayBytes");
+  const out = convertResponse({ state: first.state }, { status: 429, body: '{"error":{"message":"limited"}}' });
+  assert.ok(out.next);
+  assert.equal(out.next.body.model, "t2");
+});
+
+test("table routes carry the vision flag into routing", () => {
+  const routes = [
+    { alias: "t", name: "text-only", priority: 10, weight: 1 },
+    { alias: "t", name: "vis-model", priority: 1, weight: 1, vision: true }
+  ];
+  assert.equal(normalizeGroup(resolveModelGroups({ editorMode: "table", routes }), "t")[1].vision, true);
+  const out = convertRequest({ config: { editorMode: "table", routes } }, imageReq("t"));
+  assert.equal(out.body.model, "vis-model");
+});
+
+test("normalizeImagePolicy defaults unknown values to error", () => {
+  assert.equal(normalizeImagePolicy("strip"), "strip");
+  assert.equal(normalizeImagePolicy("error"), "error");
+  assert.equal(normalizeImagePolicy(undefined), "error");
+  assert.equal(normalizeImagePolicy("allow"), "error");
+});
+
+// ---- 0.4.1: imageDetection scope ----
+
+const historyImageReq = (alias) => ({
+  model: alias, stream: false,
+  body: {
+    model: alias, stream: false,
+    messages: [
+      { role: "user", content: [
+        { type: "text", text: "look at this" },
+        { type: "image_url", image_url: { url: "data:image/png;base64,AAAA" } }
+      ]},
+      { role: "assistant", content: "it is a red square" },
+      { role: "user", content: "translate that to Chinese" }
+    ]
+  }
+});
+
+const latestImageReq = (alias) => ({
+  model: alias, stream: false,
+  body: {
+    model: alias, stream: false,
+    messages: [
+      { role: "user", content: "hello" },
+      { role: "assistant", content: "hi" },
+      { role: "user", content: [
+        { type: "text", text: "and this?" },
+        { type: "image_url", image_url: { url: "data:image/png;base64,BBBB" } }
+      ]}
+    ]
+  }
+});
+
+test("default imageDetection=all keeps a historical image on vision targets", () => {
+  const a = "det-all";
+  const out = convertRequest({ config: { groups: textAndVision(a) } }, historyImageReq(a));
+  assert.equal(out.body.model, "vision-model");
+  assert.equal(out.state.imageDetection, "all");
+  assert.equal(out.state.strippedHistory, 0);
+});
+
+test("imageDetection=latest returns a text-only follow-up to text targets", () => {
+  const a = "det-latest-text";
+  const out = convertRequest(
+    { config: { groups: textAndVision(a), imageDetection: "latest" } },
+    historyImageReq(a)
+  );
+  assert.equal(out.body.model, "text-model");
+  assert.equal(out.state.hasImage, false);
+  assert.equal(out.state.strippedHistory, 1);
+  const first = out.body.messages[0].content;
+  assert.equal(first.some(p => p.type === "image_url"), false);
+  assert.ok(first.some(p => p.type === "text" && /image omitted/.test(p.text)));
+});
+
+test("imageDetection=latest still routes a current image to vision targets", () => {
+  const a = "det-latest-image";
+  const out = convertRequest(
+    { config: { groups: textAndVision(a), imageDetection: "latest" } },
+    latestImageReq(a)
+  );
+  assert.equal(out.body.model, "vision-model");
+  assert.equal(out.state.hasImage, true);
+  assert.equal(out.state.strippedHistory, 0);
+});
+
+test("imageDetection=latest does not fail a text-only follow-up under error policy", () => {
+  const a = "det-latest-no-vision";
+  const out = convertRequest(
+    { config: { groups: onlyText(a), imageDetection: "latest" } },
+    historyImageReq(a)
+  );
+  assert.equal(out.body.model, "text-model");
+  assert.equal(out.state.hasImage, false);
+  assert.equal(out.state.strippedHistory, 1);
+});
+
+test("imageDetection=latest still fails a current image under error policy", () => {
+  const a = "det-latest-current-fail";
+  assert.throws(
+    () => convertRequest(
+      { config: { groups: onlyText(a), imageDetection: "latest" } },
+      latestImageReq(a)
+    ),
+    /no candidate is marked vision: true/
+  );
+});
+
+test("group-level imageDetection overrides the channel default", () => {
+  const a = "det-group";
+  const groups = { [a]: { ...textAndVision(a)[a], imageDetection: "latest" } };
+  const out = convertRequest({ config: { groups, imageDetection: "all" } }, historyImageReq(a));
+  assert.equal(out.state.imageDetection, "latest");
+  assert.equal(out.body.model, "text-model");
+});
+
+test("normalizeImageDetection defaults unknown values to all", () => {
+  assert.equal(normalizeImageDetection("latest"), "latest");
+  assert.equal(normalizeImageDetection("all"), "all");
+  assert.equal(normalizeImageDetection(undefined), "all");
+  assert.equal(normalizeImageDetection("last"), "all");
 });
