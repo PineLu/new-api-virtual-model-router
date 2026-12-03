@@ -4,13 +4,13 @@
 
 A lightweight **Provider Plugin API v1** for [New API](https://github.com/QuantumNous/new-api). Routes one virtual alias (for example `auto-code`) to multiple real models served by **the same provider, Base URL and API key**.
 
-> **Status: v0.4.1 adds vision-aware routing (`vision` flag, `imagePolicy` strip/error, `imageDetection` all/latest) on top of the v0.3.x fallback controls, and passes 57 unit tests.** Vision routing, the Anthropic/Responses routes and the fallback options still require live rc.51 integration tests; real-provider reliability and accurate per-target billing are not verified.
+> **Status: v0.4.3 fixes long-context fallback, records cooldown even when replay is unavailable or retries are exhausted, honors bounded Retry-After hints, and reserves priority -1 to disable a candidate.** Node tests and rc.52 plugin-runtime tests cover these changes. Full gateway integration and real-provider reliability remain unverified.
 
 ## Current scope
 
 - Virtual model aliases with multiple real upstream targets, plus transparent passthrough of directly requested models already selected by the New API gateway.
 - Highest priority first; weighted random selection within equal priority.
-- Disable a target via `enabled: false` or `weight: 0`.
+- Disable a target via `priority: -1`, `enabled: false` (JSON), or `weight: 0`; disabled targets are excluded from fallback and vision routing.
 - Vision-aware routing: image requests go only to candidates marked `vision: true`; without one, `imagePolicy` either fails the request or strips the images before routing.
 - Optional bounded fallback before a successful response starts; the retryable status list is configurable (`fallbackStatuses`, default `429, 502, 503, 504`).
 - OpenAI Chat Completions, Anthropic Messages and OpenAI Responses client routes, all converging on one OpenAI Chat routing core through New API RelayKit.
@@ -32,7 +32,7 @@ See [editor guide](docs/config-editor-modes.md) and [table config example](examp
 3. Create a type-61 Task Plugin channel bound to `virtual-model-router`.
 4. Supply the real provider's Base URL and API key.
 5. Add the alias `auto-code` to the channel model list. **Do not set model_mapping**.
-6. Set plugin channel config: `groups` is an object keyed by alias (see [example](examples/channel-config.json)); `maxRetries` defaults to 1 and `maxReplayBytes` to 32768. All v0.3.1 options are optional — see [fallback observability](docs/fallback-observability.md).
+6. Set plugin channel config: `groups` is an object keyed by alias (see [example](examples/channel-config.json)); `maxRetries` defaults to 1 and `maxReplayBytes` to 1048576 (1 MiB, configurable up to 4 MiB). All v0.3.1 options are optional — see [fallback observability](docs/fallback-observability.md).
 7. Verify the virtual model's pricing in New API. This plugin **does not** override gateway billing.
 8. The manifest currently advertises only `auto-code` in `meta.models`; adding new public aliases currently requires updating the manifest and re-uploading. Multiple-alias support is not yet live-tested.
 
@@ -102,7 +102,7 @@ Behaviour when a Chat request contains `image_url` / `input_image` parts:
 
 Two constraints worth knowing:
 
-- Vision-to-vision fallback replays the original body, so a base64 image larger than `maxReplayBytes` (32KB default) cannot be retried. `strip` is immune because the stripped body is small.
+- Vision-to-vision fallback replays the original body, so a base64 image larger than `maxReplayBytes` (1 MiB default, 4 MiB maximum in v0.4.3) cannot be retried. `strip` can reduce the body below this cap. Explicitly configured lower limits remain in effect.
 - `strip` is a lossy downgrade: the model never sees the image. Use `error` when silently ignoring an attachment is worse than failing.
 
 Full behaviour matrix, limits and trace diagnosis: [vision routing](docs/vision-routing.md).

@@ -1,10 +1,24 @@
 ---
 changelogVersion: 1
 plugin: virtual-model-router
-version: 0.4.1
+version: 0.4.3
 locale: zh-CN
 ---
 # Changelog
+
+## [0.4.3]
+
+### Fixed
+
+- 重放请求大小默认由 32 KiB 提升至 1 MiB，最大 4 MiB；保留显式配置的较小限制及 0 禁止重放语义。
+- 即使无法重放、重试关闭或耗尽、无候选模型，也标记失败模型冷却。
+- 失败轨迹新增终止原因，并在宿主错误长度限制内保留有效 JSON 和有限的上游限流元数据。
+- 已禁用的视觉候选不再影响图片策略判断。
+
+### Added
+
+- 表格和 JSON 均支持优先级 -1 禁用模型，保留原有权重 0 和 enabled: false 方式。
+- 冷却启用时支持 Retry-After 秒数或 HTTP 日期，最多 600 秒；仍为运行时内尽力而为的冷却。
 
 ## [0.4.1]
 

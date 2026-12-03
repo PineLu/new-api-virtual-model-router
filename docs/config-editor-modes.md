@@ -14,7 +14,7 @@ Select **Visual table** under Plugin settings. Fill the `Virtual model routes` r
 | auto-code | model-b | 10 | 30 |
 | auto-code | model-c | 5 | 100 |
 
-Each row describes one candidate. Priority is evaluated first; only equal-priority candidates participate in weighted selection. Use weight `0` to disable a candidate. The public alias must be included in the channel's **Models** list (P0 manifest currently advertises only `auto-code`).
+Each row describes one candidate. Priority is evaluated first; only equal-priority candidates participate in weighted selection. Use priority `-1` (v0.4.3) or weight `0` to disable a candidate without deleting its row. Priority 0 and other legacy negative priorities remain valid; -1 is reserved. Disabled candidates are excluded from initial, fallback and vision selection. The public alias must be included in the channel's **Models** list (P0 manifest currently advertises only `auto-code`).
 
 Configuration format: [examples/table-config.json](../examples/table-config.json).
 

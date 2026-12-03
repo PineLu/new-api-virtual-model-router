@@ -99,7 +99,7 @@ persists).
 {
   "groups": { "auto-code": { "models": [ { "name": "model-a", "priority": 10, "weight": 70 }, { "name": "model-b", "priority": 10, "weight": 30 } ] } },
   "maxRetries": 1,
-  "maxReplayBytes": 32768,
+  "maxReplayBytes": 1048576,
   "fallbackStatuses": [429, 502, 503, 504, 529],
   "cooldownSeconds": 30,
   "fallbackTraceEnabled": true,
@@ -110,3 +110,11 @@ persists).
 `fallbackStatuses` and `cooldownSeconds` are independent: a status outside the
 list never marks a cooldown; a status inside the list marks one only when
 `cooldownSeconds > 0`.
+
+
+## v0.4.3: long-context replay and terminal reasons
+
+- Default replay limit is 1 MiB (1048576 bytes), configurable up to 4 MiB (4194304 bytes). It is measured after protocol conversion and image policy in UTF-8 bytes. Explicit legacy caps remain honored; increase them if needed. Host state and request size limits still apply.
+- Every eligible failure marks the target cooling before checking replay availability or retry budget. The expiration uses the larger of the configured duration and a valid Retry-After header (seconds or HTTP date), bounded to 600 seconds. A configured zero still disables cooldown. The host pools runtimes, so this remains best-effort, not shared circuit-breaker state. The provider hook API has no persistent KV store.
+- With tracing enabled, retryable terminal failures include `terminalReason`: `retries_disabled`, `replay_disabled`, `replay_body_too_large`, `retry_budget_exhausted` or `no_eligible_candidate`. Successful responses remain native. A trace includes only bounded upstream rate-limit metadata, not raw error bodies or headers.
+- Cooldown never blocks every eligible candidate; when all are cooling the router still chooses the highest-priority eligible model. Priority -1 is a separate hard disable.

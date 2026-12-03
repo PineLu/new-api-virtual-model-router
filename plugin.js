@@ -6,7 +6,7 @@ export const meta = {
   apiVersion: 1,
   key: "virtual-model-router",
   name: { en: "Virtual Model Router", zh: "虚拟模型路由" },
-  version: "0.4.1",
+  version: "0.4.3",
   author: { name: "PineLu", url: "https://github.com/PineLu/new-api-virtual-model-router" },
   description: {
     en: "Route virtual model groups and pass through real models across Chat, Responses and Anthropic Messages using New API protocol converters.",
@@ -57,8 +57,8 @@ export const meta = {
         type: "array",
         title: { en: "Virtual model routes (table)", zh: "虚拟模型路由表" },
         description: {
-          en: "One row per upstream model. Equal priority uses weights; weight 0 disables a target. An empty table falls back to the JSON groups.",
-          zh: "每个上游模型一行。同优先级按权重分流；权重为 0 表示禁用。表格为空时自动读取 JSON 配置。"
+          en: "One row per upstream model. Equal priority uses weights; priority -1 or weight 0 disables a target. An empty table falls back to the JSON groups.",
+          zh: "每个上游模型一行。同优先级按权重分流；优先级 -1 或权重 0 表示禁用。表格为空时自动读取 JSON 配置。"
         },
         visibleWhen: { editorMode: ["table"] },
         items: {
@@ -75,7 +75,8 @@ export const meta = {
             },
             priority: {
               type: "integer",
-              title: { en: "Priority", zh: "优先级" },
+              title: { en: "Priority (-1 disables)", zh: "优先级（-1 禁用）" },
+              description: { en: "Higher values route first; -1 disables this target, including fallback and vision routing.", zh: "数值越高越优先；-1 禁用该目标，包括降级与视觉路由。" },
               default: 0,
               minimum: -10000,
               maximum: 10000
@@ -146,7 +147,8 @@ export const meta = {
       maxReplayBytes: {
         type: "integer",
         title: { en: "Maximum replay body bytes", zh: "允许重放的最大请求字节数" },
-        minimum: 0, maximum: 65536, default: 32768
+        description: { en: "Maximum UTF-8 request bytes retained for pre-output fallback. Default 1 MiB; 0 disables replay. Host limits still apply.", zh: "输出前降级允许保留的最大 UTF-8 请求字节数，默认 1 MiB；0 禁止重放，仍受宿主限制。" },
+        minimum: 0, maximum: 4194304, default: 1048576
       },
       fallbackStatuses: {
         type: "array",
@@ -167,8 +169,8 @@ export const meta = {
         type: "integer",
         title: { en: "Failed-target cooldown (seconds)", zh: "失败目标冷却秒数" },
         description: {
-          en: "Best-effort, in-process cooldown for a target that returned a retryable status. 0 disables it. Not shared across instances or restarts.",
-          zh: "对返回可回退状态码的上游目标做进程内尽力而为的短期冷却，0 表示关闭；不跨实例、不跨重启共享。"
+          en: "Best-effort, in-process cooldown for a target that returned a retryable status. 0 disables it. Retry-After can extend it up to 600 seconds. Not shared across instances or restarts.",
+          zh: "对返回可回退状态码的上游目标做进程内尽力而为的短期冷却，0 表示关闭；Retry-After 可延长至最多 600 秒。不跨实例、不跨重启共享。"
         },
         minimum: 0, maximum: 600, default: 0
       },
@@ -198,6 +200,9 @@ export const meta = {
 const UPSTREAM_ENDPOINT = "/v1/chat/completions";
 const DEFAULT_FALLBACK_STATUSES = Object.freeze([429, 502, 503, 504]);
 const COOLDOWN_MAX_ENTRIES = 256;
+const MAX_COOLDOWN_SECONDS = 600;
+const DEFAULT_REPLAY_BYTES = 1 << 20;
+const MAX_REPLAY_BYTES = 4 << 20;
 const TRACE_MAX_EVENTS = 8;
 const TRACE_MESSAGE_LIMIT = 4000;
 const isRecord = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
@@ -355,28 +360,39 @@ function cooldownKey(alias, name) {
   return String(alias) + "\u0000" + String(name);
 }
 
-/** Time-delta based, so the clock unit (seconds or milliseconds on the host)
- * only needs to be consistent between two calls. */
+/** Store absolute expiry in seconds, including any bounded Retry-After hint. */
 function isCooling(alias, name, now, seconds) {
   if (!(seconds > 0) || !now) return false;
-  const mark = cooldownMarks.get(cooldownKey(alias, name));
-  return Number.isFinite(mark) && now - mark >= 0 && now - mark < seconds;
+  const until = cooldownMarks.get(cooldownKey(alias, name));
+  return Number.isFinite(until) && now < until;
+}
+
+function retryAfterSeconds(headers, now) {
+  if (!isRecord(headers)) return 0;
+  const name = Object.keys(headers).find(k => k.toLowerCase() === "retry-after");
+  const raw = name === undefined ? "" : headers[name];
+  if (typeof raw !== "string" || !raw.trim()) return 0;
+  const value = raw.trim();
+  const seconds = /^\d+$/.test(value) ? Number(value)
+    : /^[A-Za-z]{3},/.test(value) ? Math.ceil(Date.parse(value) / 1000 - now) : 0;
+  return Number.isFinite(seconds) && seconds > 0 ? Math.min(seconds, MAX_COOLDOWN_SECONDS) : 0;
 }
 
 function markCooling(alias, name, now, seconds) {
   if (!(seconds > 0) || !now) return;
-  if (cooldownMarks.size >= COOLDOWN_MAX_ENTRIES) {
-    for (const [key, mark] of cooldownMarks) {
-      if (!Number.isFinite(mark) || now - mark >= seconds) cooldownMarks.delete(key);
+  const key = cooldownKey(alias, name);
+  const existing = cooldownMarks.get(key);
+  if (cooldownMarks.size >= COOLDOWN_MAX_ENTRIES && !cooldownMarks.has(key)) {
+    for (const [k, until] of cooldownMarks) {
+      if (!Number.isFinite(until) || now >= until) cooldownMarks.delete(k);
     }
-    // Still full (all entries live): drop the oldest insertion to stay bounded.
     while (cooldownMarks.size >= COOLDOWN_MAX_ENTRIES) {
       const oldest = cooldownMarks.keys().next();
       if (oldest.done) break;
       cooldownMarks.delete(oldest.value);
     }
   }
-  cooldownMarks.set(cooldownKey(alias, name), now);
+  cooldownMarks.set(key, Math.max(Number.isFinite(existing) ? existing : 0, now + seconds));
 }
 
 /** Prefer a non-cooling candidate; if every candidate is cooling, keep the
@@ -421,22 +437,39 @@ function emitFallbackEvent(state, event) {
  * reply and honours only {error}/{next}; live rc.51 testing confirmed that a
  * modified body never reaches the client while the error message does. Return
  * a ConvertError that carries the trace at the end of the message. */
-function attachTrace(reply, state, status) {
-  if (!state.fallbackTraceEnabled
-      || !Array.isArray(state.fallbackTrace) || !state.fallbackTrace.length) return reply;
-  let suffix;
-  try {
-    const payload = { alias: state.alias, attempted: state.attempted, events: state.fallbackTrace };
-    suffix = " | vmr_fallback=" + JSON.stringify(payload);
-    if (suffix.length > TRACE_MESSAGE_LIMIT) suffix = suffix.slice(0, TRACE_MESSAGE_LIMIT) + "…";
-  } catch { return reply; }
-  // JSON upstream error arrives as { body: { error } }, non-JSON as { error }.
+function attachTrace(reply, state, status, terminalReason) {
+  if (!state.fallbackTraceEnabled || !Array.isArray(state.fallbackTrace)
+      || (!state.fallbackTrace.length && !terminalReason)) return reply;
+  // Keep the host's 4096-character error cap from truncating the trace.
   const source = isRecord(reply.body) && isRecord(reply.body.error) ? reply.body.error
     : isRecord(reply.error) ? reply.error
     : isRecord(reply.body) && hasOwn(reply.body, "message") ? reply.body
-    : null;
-  if (!source) return reply;
-  const error = { status, message: String(source.message ?? "") + suffix };
+    : { message: "Upstream HTTP " + status };
+  let suffix;
+  try {
+    const payload = { alias: state.alias, attempted: state.attempted, events: state.fallbackTrace };
+    if (terminalReason) payload.terminalReason = terminalReason;
+    // OpenRouter puts rate-limit diagnostics in error.metadata. Copy only
+    // bounded non-secret fields, never raw upstream bodies or headers.
+    if (isRecord(source.metadata)) {
+      const upstream = {};
+      for (const key of ["provider_name", "provider_error_code", "limit_source"]) {
+        if (typeof source.metadata[key] === "string") upstream[key] = source.metadata[key].slice(0, 160);
+      }
+      if (Number.isFinite(source.metadata.retry_after_seconds)) upstream.retry_after_seconds = source.metadata.retry_after_seconds;
+      if (Object.keys(upstream).length) payload.upstream = upstream;
+    }
+    suffix = " | vmr_fallback=" + JSON.stringify(payload);
+    if (suffix.length > TRACE_MESSAGE_LIMIT - 256) {
+      suffix = " | vmr_fallback=" + JSON.stringify({
+        terminalReason, traceTruncated: true, attemptedCount: state.attempted.length
+      });
+    }
+  } catch { return reply; }
+  const message = String(source.message ?? ("Upstream HTTP " + status));
+  const prefixLimit = TRACE_MESSAGE_LIMIT - suffix.length;
+  const prefix = message.length > prefixLimit ? message.slice(0, prefixLimit - 1) + "…" : message;
+  const error = { status, message: prefix + suffix };
   if (typeof source.type === "string" && source.type) error.type = source.type;
   if (typeof source.code === "string" && source.code) error.code = source.code;
   return { error };
@@ -464,15 +497,17 @@ export function normalizeGroup(groups, alias) {
       throw new Error("virtual model " + alias + ": invalid weight for " + name);
     return { name, enabled: raw.enabled !== false, priority, weight, vision: raw.vision === true };
   });
-  if (!models.some(m => m.enabled && m.weight > 0))
-    throw new Error("virtual model " + alias + ": at least one enabled candidate with positive weight required");
+  if (!models.some(isEligible))
+    throw new Error("virtual model " + alias + ": at least one enabled candidate with positive weight and priority other than -1 required");
   return models;
 }
+
+const isEligible = m => m.enabled && m.weight > 0 && m.priority !== -1;
 
 /** Priority precedes weight. Excludes disabled, zero-weight or attempted models. */
 export function chooseModel(models, excluded = [], random = Math.random()) {
   const blocked = new Set(excluded);
-  const eligible = models.filter(m => m.enabled && m.weight > 0 && !blocked.has(m.name));
+  const eligible = models.filter(m => isEligible(m) && !blocked.has(m.name));
   if (!eligible.length) return null;
   const highest = Math.max(...eligible.map(m => m.priority));
   const tier = eligible.filter(m => m.priority === highest);
@@ -593,7 +628,7 @@ export function convertRequest(ctx, request) {
   let candidatePool = models;
   let imageStripped = false;
   if (hasImage) {
-    const visionModels = models.filter(m => m.vision);
+    const visionModels = models.filter(m => m.vision && isEligible(m));
     if (visionModels.length) {
       candidatePool = visionModels;
     } else if (imagePolicy === "strip") {
@@ -602,7 +637,7 @@ export function convertRequest(ctx, request) {
     } else {
       throw new Error("virtual model " + alias + ": request contains " + imageCount
         + " image part(s) but no candidate is marked vision: true"
-        + " (mark a candidate with vision: true, or set imagePolicy to \"strip\")");
+        + " (enable a candidate with vision: true, or set imagePolicy to \"strip\")");
     }
   }
   const fallbackStatuses = normalizeFallbackStatuses(config.fallbackStatuses);
@@ -612,14 +647,16 @@ export function convertRequest(ctx, request) {
   if (chosen === null) throw new Error("virtual model " + alias + ": no eligible candidates");
   const body = { ...routedBody, model: chosen.name };
   const maxRetries = integerInRange(config.maxRetries, 0, 2, 1);
-  const maxReplayBytes = integerInRange(config.maxReplayBytes, 0, 65536, 32768);
-  const replayBody = maxRetries > 0 && utf8Length(JSON.stringify(body), maxReplayBytes) <= maxReplayBytes
+  const maxReplayBytes = integerInRange(config.maxReplayBytes, 0, MAX_REPLAY_BYTES, DEFAULT_REPLAY_BYTES);
+  const replayBody = maxRetries > 0 && maxReplayBytes > 0 && utf8Length(JSON.stringify(body), maxReplayBytes) <= maxReplayBytes
     ? body : null;
+  const replayBlockedReason = replayBody ? null : maxRetries === 0 ? "retries_disabled"
+    : maxReplayBytes === 0 ? "replay_disabled" : "replay_body_too_large";
   return {
     body, path: UPSTREAM_ENDPOINT, stream: request.stream === true, nativeResponse: true,
     state: {
       alias, models, attempted: [chosen.name], maxRetries,
-      stream: request.stream === true, replayBody,
+      stream: request.stream === true, replayBody, replayBlockedReason,
       hasImage, imageStripped, imagePolicy, imageDetection, strippedHistory,
       fallbackStatuses, cooldownSeconds,
       fallbackTraceEnabled: config.fallbackTraceEnabled === true,
@@ -633,22 +670,26 @@ export function convertRequest(ctx, request) {
 export function convertResponse(ctx, response) {
   const state = ctx.state;
   const statuses = normalizeFallbackStatuses(state?.fallbackStatuses);
-  const retryable = isRecord(state) && isRecord(state.replayBody)
-    && Array.isArray(state.models) && Array.isArray(state.attempted)
-    && state.attempted.length <= state.maxRetries;
+  const virtual = isRecord(state) && state.direct !== true
+    && Array.isArray(state.models) && Array.isArray(state.attempted) && state.attempted.length > 0;
+  let terminalReason;
   // A vision-capable target was selected but the upstream still rejected the
   // images: retry inside the vision pool only. Generic 400/422 stay terminal.
   const imageUnsupported = isImageUnsupportedError(response.status, response.body)
     && state?.hasImage === true && state?.imageStripped !== true;
-  if (retryable && (statuses.includes(response.status) || imageUnsupported)) {
-    const seconds = integerInRange(state.cooldownSeconds, 0, 600, 0);
+  if (virtual && (statuses.includes(response.status) || imageUnsupported)) {
+    const seconds = integerInRange(state.cooldownSeconds, 0, MAX_COOLDOWN_SECONDS, 0);
     const now = seconds > 0 ? nowSeconds() : 0;
     const failed = state.attempted[state.attempted.length - 1];
-    markCooling(state.alias, failed, now, seconds);
+    // Health tracking must not depend on whether this request can be replayed.
+    const hint = now && seconds > 0 ? retryAfterSeconds(response.headers, now) : 0;
+    markCooling(state.alias, failed, now, Math.max(seconds, hint));
     const pool = state.hasImage && !state.imageStripped
       ? state.models.filter(m => m.vision)
       : state.models;
-    const chosen = chooseWithCooldown(pool, state.alias, state.attempted, now, seconds);
+    if (!isRecord(state.replayBody)) terminalReason = state.replayBlockedReason || "replay_unavailable";
+    else if (state.attempted.length > state.maxRetries) terminalReason = "retry_budget_exhausted";
+    const chosen = terminalReason ? null : chooseWithCooldown(pool, state.alias, state.attempted, now, seconds);
     if (chosen !== null) {
       const trace = Array.isArray(state.fallbackTrace) ? state.fallbackTrace : [];
       const event = { alias: state.alias, from: failed, status: response.status, to: chosen.name };
@@ -665,13 +706,14 @@ export function convertResponse(ctx, response) {
         state: { ...state, attempted: [...state.attempted, chosen.name], fallbackTrace: events }
       };
     }
+    if (!terminalReason) terminalReason = "no_eligible_candidate";
   }
   // Only a failed terminal reply carries a trace. Successful upstream responses
   // are normally native (this hook is not called), but keep the guarantee here
   // too so a 2xx seen by the hook is never modified.
   const reply = upstreamReply(response);
   if (response.status < 400 || !isRecord(state)) return reply;
-  return attachTrace(reply, state, response.status);
+  return attachTrace(reply, state, response.status, terminalReason);
 }
 
 /** Hook required by converter='plugin'; 2xx SSE is normally nativeResponse. */

@@ -29,7 +29,7 @@ const req = (stream = false) => ({
 
 test("manifest exposes Chat, Anthropic Messages and Responses routes through Chat", () => {
   assert.equal(meta.apiVersion, 1);
-  assert.equal(meta.version, "0.4.1");
+  assert.equal(meta.version, "0.4.3");
   assert.deepEqual(meta.models, ["auto-code"]); // rc.51 channel picker expects a non-empty models array
   assert.deepEqual(meta.relay, [
     {
@@ -584,10 +584,8 @@ test("image requests are routed only to vision-capable candidates", () => {
 
 test("image request fails by default when no candidate is vision-capable", () => {
   const a = "img-no-vision";
-  assert.throws(
-    () => convertRequest({ config: { groups: onlyText(a) } }, imageReq(a)),
-    /no candidate is marked vision: true/
-  );
+  assert.throws(() => convertRequest({ config: { groups: onlyText(a) } }, imageReq(a)),
+    /no candidate is marked vision: true/);
 });
 
 test("imagePolicy strip removes images, adds a placeholder and keeps routing", () => {
@@ -657,7 +655,7 @@ test("strip makes an oversized image request replayable", () => {
       { name: "t1", priority: 10, weight: 1 },
       { name: "t2", priority: 5, weight: 1 }
     ] } },
-    imagePolicy: "strip"
+    imagePolicy: "strip", maxReplayBytes: 32768
   } }, request);
   assert.ok(first.state.replayBody, "the stripped body must fit maxReplayBytes");
   const out = convertResponse({ state: first.state }, { status: 429, body: '{"error":{"message":"limited"}}' });
@@ -760,13 +758,9 @@ test("imageDetection=latest does not fail a text-only follow-up under error poli
 
 test("imageDetection=latest still fails a current image under error policy", () => {
   const a = "det-latest-current-fail";
-  assert.throws(
-    () => convertRequest(
-      { config: { groups: onlyText(a), imageDetection: "latest" } },
-      latestImageReq(a)
-    ),
-    /no candidate is marked vision: true/
-  );
+  assert.throws(() => convertRequest(
+    { config: { groups: onlyText(a), imageDetection: "latest" } }, latestImageReq(a)),
+    /no candidate is marked vision: true/);
 });
 
 test("group-level imageDetection overrides the channel default", () => {
@@ -782,4 +776,134 @@ test("normalizeImageDetection defaults unknown values to all", () => {
   assert.equal(normalizeImageDetection("all"), "all");
   assert.equal(normalizeImageDetection(undefined), "all");
   assert.equal(normalizeImageDetection("last"), "all");
+});
+
+function tracePayload(result) {
+  assert.ok(result.error?.message.includes(" | vmr_fallback="));
+  return JSON.parse(result.error.message.split(" | vmr_fallback=")[1]);
+}
+
+test("v0.4.3 defaults replay to 1 MiB and preserves a long agent request across two retries", () => {
+  assert.equal(meta.channelConfig.properties.maxReplayBytes.default, 1048576);
+  assert.equal(meta.channelConfig.properties.maxReplayBytes.maximum, 4194304);
+  const request = req(true);
+  request.body.messages[0].content = "中🙂x".repeat(40000);
+  const first = convertRequest({config:{groups,maxRetries:2}}, request);
+  assert.ok(first.state.replayBody);
+  assert.ok(Buffer.byteLength(JSON.stringify(first.body)) > 65536);
+  const second = convertResponse({state:first.state}, {status:429,body:'{"error":{"message":"limited"}}'});
+  const third = convertResponse({state:second.state}, {status:429,body:'{"error":{"message":"limited"}}'});
+  assert.equal(new Set([first.body.model,second.next.body.model,third.next.body.model]).size,3);
+  for (const step of [second,third]) {
+    assert.deepEqual(step.next.body.messages,request.body.messages);
+    assert.deepEqual(step.next.body.tools,request.body.tools);
+    assert.equal(step.next.stream,true);
+  }
+});
+
+test("replay caps use UTF-8 bytes, respect explicit settings and trace terminal reasons", () => {
+  const a = "replay-cap";
+  const request = prioReq(a);
+  request.body.messages[0].content = "中".repeat(200000);
+  const config = {groups:prioGroups(a),maxRetries:2,fallbackTraceEnabled:true};
+  for (const [cap,expected] of [[65536,false],[1048576,true],[4194304,true],[0,false]]) {
+    const first=convertRequest({config:{...config,maxReplayBytes:cap}},request);
+    assert.equal(Boolean(first.state.replayBody),expected);
+    const out=convertResponse({state:first.state},{status:429,body:'{"error":{"message":"limited"}}'});
+    assert.equal(Boolean(out.next),expected);
+    if (!expected) assert.equal(tracePayload(out).terminalReason,cap===0?"replay_disabled":"replay_body_too_large");
+  }
+  request.body.messages[0].content="x".repeat(4194304);
+  const first=convertRequest({config:{...config,maxReplayBytes:4194304}},request);
+  assert.equal(first.state.replayBody,null);
+  assert.equal(tracePayload(convertResponse({state:first.state},{status:429,body:'{"error":{"message":"limited"}}'})).terminalReason,"replay_body_too_large");
+});
+
+test("oversized requests still cool the failed model, even without fallback", () => {
+  const a="oversize-health", config={cooldownSeconds:30,maxReplayBytes:100,fallbackTraceEnabled:true};
+  const request=prioReq(a);
+  request.body.messages[0].content="x".repeat(500);
+  const first=withClock(1000,()=>convertRequest(prioCtx(a,config),request));
+  const out=withClock(1000,()=>convertResponse({state:first.state},{status:429,body:'{"error":{"message":"limited"}}'}));
+  assert.equal(out.next,undefined);
+  assert.equal(tracePayload(out).terminalReason,"replay_body_too_large");
+  assert.equal(withClock(1001,()=>convertRequest(prioCtx(a,config),prioReq(a))).body.model,"prio-low");
+});
+
+test("retry exhaustion still cools the last failed model and preserves previous trace", () => {
+  const a="terminal-health";
+  const models=[{name:"first",priority:30},{name:"second",priority:20},{name:"third",priority:10}];
+  const config={groups:{[a]:{models}},maxRetries:1,cooldownSeconds:30,fallbackTraceEnabled:true};
+  const err={status:429,body:'{"error":{"message":"limited"}}'};
+  const first=withClock(2000,()=>convertRequest({config},prioReq(a)));
+  const second=withClock(2000,()=>convertResponse({state:first.state},err));
+  const last=withClock(2001,()=>convertResponse({state:second.state},err));
+  assert.equal(tracePayload(last).terminalReason,"retry_budget_exhausted");
+  assert.deepEqual(tracePayload(last).attempted,["first","second"]);
+  assert.equal(withClock(2002,()=>convertRequest({config},prioReq(a))).body.model,"third");
+});
+
+test("Retry-After seconds and HTTP date extend the configured cooldown, bounded at 600", () => {
+  for (const [i,header,expected] of [[0,"90",90],[1,new Date(1090*1000).toUTCString(),90],[2,"99999",600],[3,"invalid",30],[4,"1",30]]) {
+    const a="retry-after-"+i, config={cooldownSeconds:30,maxRetries:0,fallbackTraceEnabled:true};
+    const first=withClock(1000,()=>convertRequest(prioCtx(a,config),prioReq(a)));
+    const out=withClock(1000,()=>convertResponse({state:first.state},{status:429,headers:{"rEtRy-AfTeR":header},body:'{"error":{"message":"limited"}}'}));
+    assert.equal(tracePayload(out).terminalReason,"retries_disabled");
+    assert.equal(withClock(1000+expected-1,()=>convertRequest(prioCtx(a,config),prioReq(a))).body.model,"prio-low");
+    assert.equal(withClock(1000+expected,()=>convertRequest(prioCtx(a,config),prioReq(a))).body.model,"prio-high");
+  }
+});
+
+test("cooldown zero remains disabled even with Retry-After", () => {
+  const a="retry-after-off", config={cooldownSeconds:0,maxRetries:0};
+  const first=withClock(1000,()=>convertRequest(prioCtx(a,config),prioReq(a)));
+  withClock(1000,()=>convertResponse({state:first.state},{status:429,headers:{"Retry-After":"90"},body:"limited"}));
+  assert.equal(withClock(1001,()=>convertRequest(prioCtx(a,config),prioReq(a))).body.model,"prio-high");
+});
+
+test("priority -1 is disabled in table and JSON, while zero and other legacy negatives remain eligible", () => {
+  const a="priority-disabled";
+  const models=[{name:"disabled",priority:-1,weight:100,vision:true},{name:"zero",priority:0},{name:"negative",priority:-2}];
+  for (const config of [{groups:{[a]:{models}}},{editorMode:"table",routes:models.map(m=>({...m,alias:a}))}]) {
+    const c={...config,maxRetries:2,fallbackTraceEnabled:true};
+    const first=convertRequest({config:c},prioReq(a));
+    assert.equal(first.body.model,"zero");
+    const e={status:429,body:'{"error":{"message":"limited"}}'};
+    const second=convertResponse({state:first.state},e);
+    assert.equal(second.next.body.model,"negative");
+    const last=convertResponse({state:second.state},e);
+    assert.equal(last.next,undefined);
+    assert.equal(tracePayload(last).terminalReason,"no_eligible_candidate");
+    assert.deepEqual(tracePayload(last).attempted,["zero","negative"]);
+  }
+  assert.throws(()=>normalizeGroup({[a]:{models:[models[0]]}},a),/positive weight/);
+});
+
+test("disabled vision candidates cannot prevent strip or become a fallback target", () => {
+  const a="disabled-vision";
+  const models=[{name:"text",priority:10},{name:"disabled-priority",priority:-1,vision:true},{name:"disabled-weight",weight:0,vision:true},{name:"disabled-enabled",enabled:false,vision:true}];
+  const config={groups:{[a]:{models}}};
+  assert.throws(()=>convertRequest({config},imageReq(a)),/no candidate is marked vision: true/);
+  const strip=convertRequest({config:{...config,imagePolicy:"strip"}},imageReq(a));
+  assert.equal(strip.body.model,"text");
+  assert.equal(strip.state.imageStripped,true);
+  const e={status:429,body:'{"error":{"message":"limited"}}'};
+  assert.equal(convertResponse({state:strip.state},e).next,undefined);
+  const withVision={...config,groups:{[a]:{models:[...models,{name:"active-vision",vision:true}]}}};
+  const first=convertRequest({config:withVision},imageReq(a));
+  assert.equal(first.body.model,"active-vision");
+  assert.equal(convertResponse({state:first.state},e).next,undefined);
+});
+
+test("terminal trace preserves bounded upstream limit metadata and stays parseable", () => {
+  const a = "long-error-trace";
+  const first = convertRequest(prioCtx(a,{maxRetries:0,fallbackTraceEnabled:true}),prioReq(a));
+  const result = convertResponse({state:first.state},{status:429,body:JSON.stringify({error:{message:"x".repeat(10000),metadata:{provider_name:"Particle",provider_error_code:"admission_queue_timeout",limit_source:"upstream_provider_shared_pool",retry_after_seconds:1,raw:"private"}}})});
+  assert.ok(result.error.message.length <= 4000);
+  const trace=tracePayload(result);
+  assert.equal(trace.terminalReason,"retries_disabled");
+  assert.equal(trace.upstream.provider_error_code,"admission_queue_timeout");
+  assert.equal(trace.upstream.limit_source,"upstream_provider_shared_pool");
+  assert.equal(trace.upstream.retry_after_seconds,1);
+  assert.equal(trace.upstream.raw,undefined);
 });

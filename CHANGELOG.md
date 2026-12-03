@@ -1,12 +1,26 @@
 ---
 changelogVersion: 1
 plugin: virtual-model-router
-version: 0.4.1
+version: 0.4.3
 locale: en
 translations:
   zh-CN: CHANGELOG.zh-CN.md
 ---
 # Changelog
+
+## [0.4.3]
+
+### Fixed
+
+- Raise default replay body limit to 1 MiB, configurable up to 4 MiB; keep explicit lower limits and 0 (disable replay).
+- Record a failed target's cooldown even when the body cannot be replayed, retries are disabled/exhausted or no eligible fallback remains.
+- Include a terminal reason in failed-request traces, even before the first fallback. Preserve bounded upstream rate-limit metadata and valid JSON within the host error message limit.
+- Filter disabled vision candidates before applying the image policy.
+
+### Added
+
+- Reserve priority -1 for disabling a route in both JSON and table mode; weight 0 and enabled: false continue to work.
+- Extend enabled cooldown using Retry-After seconds or HTTP date, capped at 600 seconds. Cooldown remains best-effort and runtime-local.
 
 ## [0.4.1]
 
