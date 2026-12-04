@@ -38,15 +38,16 @@ See [editor guide](docs/config-editor-modes.md) and [table config example](examp
 
 ## Multi-protocol routing (v0.3.0)
 
-The plugin declares three client routes, all targeting the same upstream Chat Completions endpoint:
+The plugin declares four client routes (three API endpoints plus the dashboard Playground alias), all targeting the same upstream Chat Completions endpoint:
 
 | Client endpoint | New API RelayKit converter | Plugin routing format |
 | --- | --- | --- |
 | /v1/chat/completions | plugin | OpenAI Chat |
+| /pg/chat/completions | plugin | OpenAI Chat (Playground, since v0.4.4) |
 | /v1/messages | anthropic_messages_to_openai_chat_completions+plugin | OpenAI Chat |
 | /v1/responses | openai_responses_to_openai_chat_completions+plugin | OpenAI Chat |
 
-RelayKit converts the client request into Chat Completions before convertRequest. The plugin only performs alias resolution, weighted selection, fallback and real-model passthrough. The upstream Chat response is handed back to RelayKit, which converts it to the client's original protocol. The same routing configuration therefore applies to all three entry points.
+RelayKit converts the client request into Chat Completions before convertRequest. The plugin only performs alias resolution, weighted selection, fallback and real-model passthrough. The upstream Chat response is handed back to RelayKit, which converts it to the client's original protocol. The same routing configuration therefore applies to all four entry points. The Playground path uses the dashboard login, not an API token.
 
 This reuses New API's built-in converters; the plugin does not implement Anthropic or Responses codecs. Protocol-specific fields and semantics are only as compatible as the host converter. In particular, verify thinking/reasoning, tool calls, multi-turn state and streaming behavior against the exact New API build and client.
 

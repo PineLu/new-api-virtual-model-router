@@ -1,10 +1,16 @@
 ---
 changelogVersion: 1
 plugin: virtual-model-router
-version: 0.4.3
+version: 0.4.4
 locale: zh-CN
 ---
 # Changelog
+
+## [0.4.4]
+
+### Added
+
+- 增加 New API 游乐场入口 `/pg/chat/completions`，复用 Chat 路由核心，上游仍统一请求 `/v1/chat/completions`。
 
 ## [0.4.3]
 

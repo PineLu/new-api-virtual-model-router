@@ -36,11 +36,12 @@
 
 ## 多协议路由（v0.3.0）
 
-三个客户端入口最终共用同一个 OpenAI Chat 路由核心：
+三个 API 协议入口与游乐场（v0.4.4 起）共用同一个 OpenAI Chat 路由核心：
 
 | 客户端入口 | New API RelayKit 转换器 | 插件收到的格式 |
 |---|---|---|
 | /v1/chat/completions | plugin | OpenAI Chat |
+| /pg/chat/completions | plugin | OpenAI Chat（游乐场，使用面板登录态） |
 | /v1/messages | anthropic_messages_to_openai_chat_completions+plugin | OpenAI Chat |
 | /v1/responses | openai_responses_to_openai_chat_completions+plugin | OpenAI Chat |
 

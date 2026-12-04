@@ -9,6 +9,7 @@ Keep Virtual Model Router responsible only for model routing. Reuse New API Rela
 | Client path | RelayKit converter | Plugin input format | Upstream path |
 | --- | --- | --- | --- |
 | /v1/chat/completions | plugin | OpenAI Chat | /v1/chat/completions |
+| /pg/chat/completions | plugin | OpenAI Chat (Playground, since v0.4.4) | /v1/chat/completions |
 | /v1/messages | anthropic_messages_to_openai_chat_completions+plugin | OpenAI Chat | /v1/chat/completions |
 | /v1/responses | openai_responses_to_openai_chat_completions+plugin | OpenAI Chat | /v1/chat/completions |
 

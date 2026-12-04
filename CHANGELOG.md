@@ -1,12 +1,18 @@
 ---
 changelogVersion: 1
 plugin: virtual-model-router
-version: 0.4.3
+version: 0.4.4
 locale: en
 translations:
   zh-CN: CHANGELOG.zh-CN.md
 ---
 # Changelog
+
+## [0.4.4]
+
+### Added
+
+- Register the New API Playground path `/pg/chat/completions` as an alias of the existing Chat routing core; upstream requests still use `/v1/chat/completions`.
 
 ## [0.4.3]
 

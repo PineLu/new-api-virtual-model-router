@@ -27,13 +27,18 @@ const req = (stream = false) => ({
   }
 });
 
-test("manifest exposes Chat, Anthropic Messages and Responses routes through Chat", () => {
+test("manifest exposes Chat, Playground, Anthropic Messages and Responses routes through Chat", () => {
   assert.equal(meta.apiVersion, 1);
-  assert.equal(meta.version, "0.4.3");
+  assert.equal(meta.version, "0.4.4");
   assert.deepEqual(meta.models, ["auto-code"]); // rc.51 channel picker expects a non-empty models array
   assert.deepEqual(meta.relay, [
     {
       incoming_path: "/v1/chat/completions",
+      upstream_path: "/v1/chat/completions",
+      converter: "plugin"
+    },
+    {
+      incoming_path: "/pg/chat/completions",
       upstream_path: "/v1/chat/completions",
       converter: "plugin"
     },
@@ -72,7 +77,7 @@ test("manifest exposes Chat, Anthropic Messages and Responses routes through Cha
 });
 test("all client protocols share the same canonical Chat routing core", () => {
   const singleTarget = { "auto-code": { models: [{ name: "model-only" }] } };
-  for (const path of ["/v1/chat/completions", "/v1/messages", "/v1/responses"]) {
+  for (const path of ["/v1/chat/completions", "/pg/chat/completions", "/v1/messages", "/v1/responses"]) {
     const request = req(true);
     const result = convertRequest({ ...ctx({ groups: singleTarget }), path }, request);
     assert.equal(result.path, "/v1/chat/completions", path);
@@ -85,7 +90,7 @@ test("all client protocols share the same canonical Chat routing core", () => {
 });
 
 test("direct real-model passthrough is shared across all client routes", () => {
-  for (const path of ["/v1/chat/completions", "/v1/messages", "/v1/responses"]) {
+  for (const path of ["/v1/chat/completions", "/pg/chat/completions", "/v1/messages", "/v1/responses"]) {
     const request = req(false);
     request.model = "openrouter/free";
     request.body.model = "openrouter/free";

@@ -6,7 +6,7 @@ export const meta = {
   apiVersion: 1,
   key: "virtual-model-router",
   name: { en: "Virtual Model Router", zh: "虚拟模型路由" },
-  version: "0.4.3",
+  version: "0.4.4",
   author: { name: "PineLu", url: "https://github.com/PineLu/new-api-virtual-model-router" },
   description: {
     en: "Route virtual model groups and pass through real models across Chat, Responses and Anthropic Messages using New API protocol converters.",
@@ -18,6 +18,12 @@ export const meta = {
     // OpenAI Chat Completions is the router's canonical internal format.
     {
       incoming_path: "/v1/chat/completions",
+      upstream_path: "/v1/chat/completions",
+      converter: "plugin"
+    },
+    // New API Playground filters provider channels by the original /pg path.
+    {
+      incoming_path: "/pg/chat/completions",
       upstream_path: "/v1/chat/completions",
       converter: "plugin"
     },
